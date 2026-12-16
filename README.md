@@ -53,7 +53,7 @@ jobs:
     steps:
       # Checkout the existing content of thre repository
       - name: Checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
 
       # Create directory profile if it does not exist
       - name: Create profile directory
@@ -61,7 +61,7 @@ jobs:
 
       # Run the deployment overview action
       - name: Deployment overview
-        uses: prodyna/deployment-overview@v0.3
+        uses: prodyna/deployment-overview@v1.1
         with:
           # The organization to query
           organization: prodyna-yasm
@@ -125,8 +125,25 @@ go buid main.go -o deployment-overview
 | --verbose | VERBOSE | false  | 1                        | 0                                                                           | Verbosity level, 0=info, 1=debug. Overrides the environment variable VERBOSE. |
 | --environment-links | ENVIRONMENT_LINKS | false  | -                        | https://dev.example.com,https://staging.example.com,https://www.example.com | Links to the environments. Comma separated list.                             |
 | --template-file | TEMPLATE_FILE | false  | -                        | template/default.md                                              | The template file to use.                                                    |
+| --max-items | MAX_ITEMS | false  | 50                       | 100                                                                         | Maximum number of commits, pull requests and workflows listed per repository. The counts are always complete. |
+| --max-releases | MAX_RELEASES | false  | 3                        | 5                                                                           | Number of last releases listed per repository.                               |
 | --target-json-file | TARGET_JSON_FILE | false  | deployment-overview.json | -                                                                           | The target file to write the result to as JSON.                               |
 | --target-md-file | TARGET_MD_FILE | false  | deployment-overview.md   | -                                                                           | The target file to write the result to as Markdown.                           |
+
+## How the deployed version is determined
+
+For every environment the action pages through the deployments, newest first, until it finds the last successful one.
+Deployments that failed, were cancelled or are waiting for an approval are skipped. The overview shows
+
+* the version, if there is a successful deployment
+* `–`, if the environment has never been deployed successfully
+* :warning: `unknown`, if the deployments could not be read. The reason is shown in the section of the repository.
+
+## Errors and rate limits
+
+Read requests are repeated on network errors, server errors and rate limits, respecting the waiting time requested by
+GitHub. If the rate limit is exhausted for longer than two minutes, the action fails without writing any file, so that an existing
+overview is kept.
 
 ## Required PAT permissions
 
@@ -135,6 +152,7 @@ The PAT should be a Fine Grain PAT that belongs to the target organization and h
 | Permission | Access |
 | --- | --- |
 | Actions | Read |
+| Contents | Read |
 | Deployments | Read |
 | Environments | Read |
 | Metadata | Read |

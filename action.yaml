@@ -47,6 +47,14 @@ inputs:
     description: 'The template file to use'
     required: false
     default: '/template/default.tpl'
+  max-items:
+    description: 'Maximum number of commits, pull requests and workflows listed per repository, the counts are always complete'
+    required: false
+    default: '50'
+  max-releases:
+    description: 'Number of last releases listed per repository'
+    required: false
+    default: '3'
 runs:
   using: 'docker'
   image: 'Dockerfile'
@@ -63,3 +71,5 @@ runs:
     TEMPLATE_FILE: ${{ inputs.template-file }}
     TARGET_JSON_FILE: ${{ inputs.target-json-file }}
     TARGET_MD_FILE: ${{ inputs.target-md-file }}
+    MAX_ITEMS: ${{ inputs.max-items }}
+    MAX_RELEASES: ${{ inputs.max-releases }}
