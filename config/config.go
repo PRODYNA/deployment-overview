@@ -25,6 +25,8 @@ const (
 	keyTitle            = "TITLE"
 	keyTargetJsonFile   = "TARGET_JSON_FILE"
 	keyTargetMdFile     = "TARGET_MD_FILE"
+	keyMaxItems         = "MAX_ITEMS"
+	keyMaxReleases      = "MAX_RELEASES"
 )
 
 type Config struct {
@@ -39,6 +41,8 @@ type Config struct {
 	GithubServerURL  string
 	TemplateFile     string
 	Title            string
+	MaxItems         int
+	MaxReleases      int
 }
 
 func CreateConfig(ctx context.Context) (*Config, error) {
@@ -54,6 +58,8 @@ func CreateConfig(ctx context.Context) (*Config, error) {
 	flag.StringVar(&c.EnvironmentLinks, "environment-links", lookupEnvOrString(keyEnvironmentLinks, ""), "Links to environments. Comma separated list.")
 	flag.StringVar(&c.TemplateFile, "template-file", lookupEnvOrString(keyTemplateFile, "template/default.tpl"), "The template file to use for rendering the result. Defaults to 'template/default.tpl'.")
 	flag.StringVar(&c.Title, "title", lookupEnvOrString(keyTitle, "Organization Overview"), "The title to use for the result. Defaults to 'Organization Overview'.")
+	flag.IntVar(&c.MaxItems, "max-items", lookupEnvOrInt(keyMaxItems, 50), "Maximum number of commits, pull requests and workflows listed per repository. The counts are always complete.")
+	flag.IntVar(&c.MaxReleases, "max-releases", lookupEnvOrInt(keyMaxReleases, 3), "Number of last releases listed per repository.")
 	verbose := flag.Int("verbose", lookupEnvOrInt(keyVerbose, 0), "Verbosity level, 0=info, 1=debug. Overrides the environment variable VERBOSE.")
 
 	flag.Parse()
@@ -103,8 +109,11 @@ func (c *Config) Validate() error {
 		return errors.New("GitHub server URL must be an absolute URL with a host")
 	}
 
-	return nil
+	if c.MaxItems < 0 || c.MaxReleases < 0 {
+		return errors.New("Max items and max releases must not be negative")
+	}
 
+	return nil
 }
 
 func validateURL(value string) error {
@@ -116,15 +125,26 @@ func validateURL(value string) error {
 }
 
 func (c *Config) RepositoriesAsList() []string {
-	return strings.Split(c.Repositories, ",")
+	return splitList(c.Repositories)
 }
 
 func (c *Config) EnvironmentsAsList() []string {
-	return strings.Split(c.Environments, ",")
+	return splitList(c.Environments)
 }
 
 func (c *Config) EnvironmentLinksAsList() []string {
 	return strings.Split(c.EnvironmentLinks, ",")
+}
+
+// splitList splits a comma separated list and ignores whitespace and empty entries.
+func splitList(value string) []string {
+	var list []string
+	for _, entry := range strings.Split(value, ",") {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			list = append(list, entry)
+		}
+	}
+	return list
 }
 
 func lookupEnvOrString(key string, defaultVal string) string {

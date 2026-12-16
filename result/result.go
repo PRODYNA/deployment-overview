@@ -4,18 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/google/go-github/v92/github"
 	"github.com/prodyna/deployment-overview/config"
 	"log/slog"
+	"net/http"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
 )
 
-const (
-	windowSize = 50
-)
+// pageSize is the maximum GitHub allows. All lists are read page by page.
+const pageSize = 100
 
 type Release struct {
 	Tag       string           `json:"Tag"`
@@ -44,6 +46,8 @@ type Repository struct {
 	DefaultBranch string        `json:"DefaultBranch"`
 	Tags          []Tag         `json:"Tags"`
 	Workflows     Workflows     `json:"Workflows"`
+
+	rateLimit error
 }
 
 type Tag struct {
@@ -88,6 +92,8 @@ type Environment struct {
 	Version   string `json:"Version"`
 	IsRelease bool   `json:"IsRelease"`
 	IsCurrent bool   `json:"IsCurrent"`
+	// Unknown is set if the deployments could not be read.
+	Unknown bool `json:"Unknown"`
 }
 
 type EnvironmentDescription struct {
@@ -106,198 +112,300 @@ type PullRequest struct {
 	Link  string `json:"Link"`
 }
 
+// IterateRepositories collects the data of all configured repositories. A repository that
+// cannot be read completely stays in the overview and carries the error. An exhausted rate
+// limit affects everything that follows, so it aborts instead of producing an empty overview.
 func (organization *Organization) IterateRepositories(ctx context.Context, gh *github.Client, config config.Config) error {
-
-	// split config.repositories by comma
-	for _, rep := range config.RepositoriesAsList() {
-		slog.InfoContext(ctx, "Processing repository", "organization", config.Organization, "repository", rep)
-		repository := Repository{
-			Name: rep,
-			Link: fmt.Sprintf("%s/%s/%s", strings.TrimRight(config.GithubServerURL, "/"), config.Organization, rep),
+	for _, name := range config.RepositoriesAsList() {
+		slog.InfoContext(ctx, "Processing repository", "organization", config.Organization, "repository", name)
+		repository := loadRepository(ctx, gh, config, name)
+		if repository.rateLimit != nil {
+			return repository.rateLimit
 		}
-
-		repo, _, err := gh.Repositories.Get(ctx, config.Organization, rep)
-		if err != nil {
-			slog.ErrorContext(ctx, "Unable to get repository", "organization", config.Organization, "repository", rep, "error", err)
-			repository.Error = err.Error()
-			continue
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		repository.DefaultBranch = repo.GetDefaultBranch()
+		organization.Repositories = append(organization.Repositories, repository)
+	}
+	organization.LastUpdated = time.Now().Format(time.RFC3339)
+	return nil
+}
 
-		// get the latest release
-		release, _, err := gh.Repositories.GetLatestRelease(ctx, config.Organization, rep)
+func loadRepository(ctx context.Context, gh *github.Client, config config.Config, name string) Repository {
+	server := strings.TrimRight(config.GithubServerURL, "/")
+	repository := Repository{
+		Name: name,
+		Link: fmt.Sprintf("%s/%s/%s", server, config.Organization, name),
+	}
+
+	repo, _, err := gh.Repositories.Get(ctx, config.Organization, name)
+	if err != nil {
+		repository.addError(ctx, "Unable to get repository", err)
+		for _, env := range config.EnvironmentsAsList() {
+			repository.Environments = append(repository.Environments, Environment{Name: env, Unknown: true})
+		}
+		return repository
+	}
+	repository.DefaultBranch = repo.GetDefaultBranch()
+
+	if err := repository.loadReleases(ctx, gh, config); err != nil {
+		repository.addError(ctx, "Unable to get releases", err)
+	}
+	if err := repository.loadWorkflows(ctx, gh, config, server); err != nil {
+		repository.addError(ctx, "Unable to list waiting workflows", err)
+	}
+	if err := repository.loadPullRequests(ctx, gh, config, server); err != nil {
+		repository.addError(ctx, "Unable to list open pull requests", err)
+	}
+	if err := repository.loadCommits(ctx, gh, config, server); err != nil {
+		repository.addError(ctx, "Unable to list commits", err)
+	}
+	for _, env := range config.EnvironmentsAsList() {
+		slog.InfoContext(ctx, "Processing environment", "repository", name, "environment", env)
+		environment, err := repository.loadEnvironment(ctx, gh, config.Organization, env)
 		if err != nil {
-			slog.ErrorContext(ctx, "Unable to get latest release", "organization", config.Organization, "repository", rep, "error", err)
-			repository.Error = err.Error()
-		} else {
-			repository.LatestRelease = Release{
+			repository.addError(ctx, "Unable to get deployments of "+env, err)
+			environment = Environment{Name: env, Unknown: true}
+		}
+		// Every environment is added, so that the columns of the overview always match.
+		repository.Environments = append(repository.Environments, environment)
+	}
+	return repository
+}
+
+func (repository *Repository) addError(ctx context.Context, message string, err error) {
+	slog.ErrorContext(ctx, message, "repository", repository.Name, "error", err)
+	var primary *github.RateLimitError
+	var secondary *github.AbuseRateLimitError
+	if errors.As(err, &primary) || errors.As(err, &secondary) {
+		repository.rateLimit = err
+	}
+	if repository.Error != "" {
+		repository.Error += "; "
+	}
+	repository.Error += message + ": " + strings.ReplaceAll(err.Error(), "\n", " ")
+}
+
+func isNotFound(err error) bool {
+	var response *github.ErrorResponse
+	return errors.As(err, &response) && response.Response != nil && response.Response.StatusCode == http.StatusNotFound
+}
+
+func (repository *Repository) loadReleases(ctx context.Context, gh *github.Client, config config.Config) error {
+	release, _, err := gh.Repositories.GetLatestRelease(ctx, config.Organization, repository.Name)
+	if isNotFound(err) {
+		return nil // the repository has no release yet
+	}
+	if err != nil {
+		return err
+	}
+	repository.LatestRelease = Release{
+		Tag:       release.GetTagName(),
+		Title:     release.GetName(),
+		Link:      release.GetHTMLURL(),
+		Timestamp: release.GetPublishedAt(),
+	}
+
+	opts := &github.ListOptions{PerPage: pageSize}
+	for {
+		releases, resp, err := gh.Repositories.ListReleases(ctx, config.Organization, repository.Name, opts)
+		if err != nil {
+			return err
+		}
+		for _, release := range releases {
+			if release.GetDraft() {
+				continue
+			}
+			if len(repository.Releases) >= config.MaxReleases {
+				return nil
+			}
+			repository.Releases = append(repository.Releases, Release{
 				Tag:       release.GetTagName(),
 				Title:     release.GetName(),
 				Link:      release.GetHTMLURL(),
 				Timestamp: release.GetPublishedAt(),
-			}
+			})
 		}
-
-		// get all releases
-		releases, _, err := gh.Repositories.ListReleases(ctx, config.Organization, rep, nil)
-		if err != nil {
-			slog.ErrorContext(ctx, "Unable to list releases", "organization", config.Organization, "repository", rep, "error", err)
-			repository.Error = err.Error()
-		} else {
-			for i, release := range releases {
-				repository.Releases = append(repository.Releases, Release{
-					Tag:       release.GetTagName(),
-					Title:     release.GetName(),
-					Link:      release.GetHTMLURL(),
-					Timestamp: release.CreatedAt,
-				})
-				if i == 2 {
-					break
-				}
-			}
+		if resp.NextPage == 0 {
+			return nil
 		}
+		opts.Page = resp.NextPage
+	}
+}
 
-		// get all workflows
-		workflows, _, err := gh.Actions.ListRepositoryWorkflowRuns(ctx, config.Organization, rep, &github.ListWorkflowRunsOptions{
-			ListOptions: github.ListOptions{PerPage: windowSize},
-			Status:      "waiting",
-		})
+func (repository *Repository) loadWorkflows(ctx context.Context, gh *github.Client, config config.Config, server string) error {
+	repository.Workflows.Link = fmt.Sprintf("%s/%s/%s/actions?query=is%%3Awaiting", server, config.Organization, repository.Name)
+	opts := &github.ListWorkflowRunsOptions{Status: "waiting", ListOptions: github.ListOptions{PerPage: pageSize}}
+	for {
+		runs, resp, err := gh.Actions.ListRepositoryWorkflowRuns(ctx, config.Organization, repository.Name, opts)
 		if err != nil {
-			slog.ErrorContext(ctx, "Unable to list workflows", "organization", config.Organization, "repository", rep, "error", err)
-			repository.Error = err.Error()
-		} else {
-			repository.Workflows.Link = fmt.Sprintf("%s/%s/%s/actions?query=is%%3Awaiting", strings.TrimRight(config.GithubServerURL, "/"), config.Organization, rep)
-			for _, workflowrun := range workflows.WorkflowRuns {
+			return err
+		}
+		for _, run := range runs.WorkflowRuns {
+			repository.Workflows.Count++
+			if len(repository.Workflows.Workflows) < config.MaxItems {
 				repository.Workflows.Workflows = append(repository.Workflows.Workflows, Worfklow{
-					Name:      workflowrun.GetDisplayTitle(),
-					Timestamp: workflowrun.GetCreatedAt(),
-					Link:      workflowrun.GetHTMLURL(),
+					Name:      run.GetDisplayTitle(),
+					Timestamp: run.GetCreatedAt(),
+					Link:      run.GetHTMLURL(),
 				})
 			}
-			repository.Workflows.Count = len(repository.Workflows.Workflows)
 		}
+		if resp.NextPage == 0 {
+			return nil
+		}
+		opts.Page = resp.NextPage
+	}
+}
 
-		// check if the repository has open pull requests
-		pulls, _, err := gh.PullRequests.List(ctx, config.Organization, rep, &github.PullRequestListOptions{State: "open"})
+func (repository *Repository) loadPullRequests(ctx context.Context, gh *github.Client, config config.Config, server string) error {
+	repository.PullRequests.Link = fmt.Sprintf("%s/%s/%s/pulls", server, config.Organization, repository.Name)
+	opts := &github.PullRequestListOptions{State: "open", ListOptions: github.ListOptions{PerPage: pageSize}}
+	for {
+		pulls, resp, err := gh.PullRequests.List(ctx, config.Organization, repository.Name, opts)
 		if err != nil {
-			slog.ErrorContext(ctx, "Unable to list open pull requests", "organization", config.Organization, "repository", repo, "error", err)
-			repository.Error = err.Error()
-		} else {
-			repository.PullRequests.Count = len(pulls)
-			repository.PullRequests.Link = fmt.Sprintf("%s/%s/%s/pulls", strings.TrimRight(config.GithubServerURL, "/"), config.Organization, rep)
-
-			for _, pull := range pulls {
+			return err
+		}
+		for _, pull := range pulls {
+			repository.PullRequests.Count++
+			if len(repository.PullRequests.PullRequests) < config.MaxItems {
 				repository.PullRequests.PullRequests = append(repository.PullRequests.PullRequests, PullRequest{
 					Title: pull.GetTitle(),
 					Link:  pull.GetHTMLURL(),
 				})
 			}
 		}
+		if resp.NextPage == 0 {
+			return nil
+		}
+		opts.Page = resp.NextPage
+	}
+}
 
-		// get all commits since the latest release
-		commits, _, err := gh.Repositories.ListCommits(ctx, config.Organization, rep, &github.CommitsListOptions{
-			Since: repository.LatestRelease.Timestamp.Time,
-		})
-		if err != nil {
-			slog.ErrorContext(ctx, "Unable to list commits", "organization", config.Organization, "repository", rep, "error", err)
-			repository.Error = err.Error()
-		} else {
-			repository.Commits.Count = len(commits)
-			repository.Commits.Link = fmt.Sprintf("%s/%s/%s/compare/%s..HEAD", strings.TrimRight(config.GithubServerURL, "/"), config.Organization, rep, repository.LatestRelease.Tag)
-			for _, commit := range commits {
-				message := commit.GetCommit().GetMessage()
-				firstLine := strings.Split(message, "\n")[0]
-				repository.Commits.Commits = append(repository.Commits.Commits, Commit{
-					Text: firstLine,
-					SHA:  commit.GetSHA(),
-					Author: Author{
-						Name: commit.GetAuthor().GetLogin(),
-						Link: fmt.Sprintf("%s/%s", strings.TrimRight(config.GithubServerURL, "/"), commit.GetAuthor().GetLogin()),
-					},
-					Timestamp: commit.GetCommit().GetAuthor().GetDate(),
-					Link:      fmt.Sprintf("%s/%s/%s/commit/%s", strings.TrimRight(config.GithubServerURL, "/"), config.Organization, rep, commit.GetSHA()),
-				})
+// loadCommits loads the commits on the default branch that are not part of the latest release.
+func (repository *Repository) loadCommits(ctx context.Context, gh *github.Client, config config.Config, server string) error {
+	var commits []*github.RepositoryCommit
+	if tag := repository.LatestRelease.Tag; tag != "" {
+		repository.Commits.Link = fmt.Sprintf("%s/%s/%s/compare/%s...%s", server, config.Organization, repository.Name, tag, repository.DefaultBranch)
+		opts := &github.ListOptions{PerPage: pageSize}
+		for {
+			comparison, resp, err := gh.Repositories.CompareCommits(ctx, config.Organization, repository.Name, tag, repository.DefaultBranch, opts)
+			if err != nil {
+				return err
 			}
+			commits = append(commits, comparison.Commits...)
+			if resp.NextPage == 0 {
+				break
+			}
+			opts.Page = resp.NextPage
 		}
-
-		slog.DebugContext(ctx, "Repository", "organization", config.Organization, "id", repo.GetID())
-		err = repository.IterateEnvironments(ctx, gh, config)
-		if err != nil {
-			slog.ErrorContext(ctx, "Unable to iterate environments", "organization", config.Organization, "repository", repo, "error", err)
-			repository.Error = err.Error()
+		slices.Reverse(commits) // newest first
+	} else {
+		repository.Commits.Link = fmt.Sprintf("%s/%s/%s/commits/%s", server, config.Organization, repository.Name, repository.DefaultBranch)
+		opts := &github.CommitsListOptions{SHA: repository.DefaultBranch, ListOptions: github.ListOptions{PerPage: pageSize}}
+		for {
+			page, resp, err := gh.Repositories.ListCommits(ctx, config.Organization, repository.Name, opts)
+			if err != nil {
+				return err
+			}
+			commits = append(commits, page...)
+			if resp.NextPage == 0 {
+				break
+			}
+			opts.Page = resp.NextPage
 		}
-
-		organization.Repositories = append(organization.Repositories, repository)
 	}
 
-	organization.LastUpdated = time.Now().Format(time.RFC3339)
-
+	repository.Commits.Count = len(commits)
+	for _, commit := range commits[:min(len(commits), config.MaxItems)] {
+		author := Author{Name: commit.GetCommit().GetAuthor().GetName()}
+		if login := commit.GetAuthor().GetLogin(); login != "" {
+			author = Author{Name: login, Link: server + "/" + login}
+		}
+		repository.Commits.Commits = append(repository.Commits.Commits, Commit{
+			Text:      strings.Split(commit.GetCommit().GetMessage(), "\n")[0],
+			SHA:       commit.GetSHA(),
+			Author:    author,
+			Timestamp: commit.GetCommit().GetAuthor().GetDate(),
+			Link:      fmt.Sprintf("%s/%s/%s/commit/%s", server, config.Organization, repository.Name, commit.GetSHA()),
+		})
+	}
 	return nil
 }
 
-func (repository *Repository) IterateEnvironments(ctx context.Context, gh *github.Client, config config.Config) (err error) {
-	// split config.environments by comma
-	for _, env := range config.EnvironmentsAsList() {
-		slog.InfoContext(ctx, "Processing environment", "organization", config.Organization, "repository", repository.Name, "environment", env)
-		environment := Environment{Name: env}
-
-		deployments, _, err := gh.Repositories.ListDeployments(ctx, config.Organization, repository.Name, nil)
+// loadEnvironment pages through the deployments of one environment, newest first, until
+// it finds the last successful one. The Version stays empty if there is none.
+func (repository *Repository) loadEnvironment(ctx context.Context, gh *github.Client, organization string, name string) (Environment, error) {
+	environment := Environment{Name: name}
+	opts := &github.DeploymentsListOptions{Environment: name, ListOptions: github.ListOptions{PerPage: pageSize}}
+	for {
+		deployments, resp, err := gh.Repositories.ListDeployments(ctx, organization, repository.Name, opts)
 		if err != nil {
-			slog.ErrorContext(ctx, "Unable to list deployments", "organization", config.Organization, "repository", repository.Name, "error", err)
-			environment.Version = err.Error()
-			continue
+			return environment, err
 		}
-
 		for _, deployment := range deployments {
-			if deployment.GetEnvironment() == env {
+			successful, err := wasSuccessful(ctx, gh, organization, repository.Name, deployment.GetID())
+			if err != nil {
+				return environment, err
+			}
+			slog.DebugContext(ctx, "Deployment", "repository", repository.Name, "environment", name, "deployment", deployment.GetID(), "ref", deployment.GetRef(), "successful", successful)
+			if !successful {
+				continue
+			}
+			environment.IsRelease, err = repository.isTag(ctx, gh, organization, deployment.GetRef())
+			if err != nil {
+				return environment, err
+			}
+			if environment.IsRelease {
+				environment.Version = deployment.GetRef()
+			} else {
+				sha := deployment.GetSHA()
+				environment.Version = sha[:min(len(sha), 7)]
+			}
+			environment.IsCurrent = environment.IsRelease && environment.Version == repository.LatestRelease.Tag
+			return environment, nil
+		}
+		if resp.NextPage == 0 {
+			return environment, nil
+		}
+		opts.Page = resp.NextPage
+	}
+}
 
-				// get the status for this deployment
-				statuses, _, err := gh.Repositories.ListDeploymentStatuses(ctx, config.Organization, repository.Name, deployment.GetID(), &github.ListOptions{PerPage: 100})
-				if err != nil {
-					slog.ErrorContext(ctx, "Unable to list deployment statuses", "organization", config.Organization, "repository", repository.Name, "error", err)
-					environment.Version = err.Error()
-					continue
-				}
-				// create a comma separated list of statuses
-				stati := make([]string, 0)
-				for _, status := range statuses {
-					stati = append(stati, status.GetState())
-				}
-
-				slog.DebugContext(ctx, "Deployment", "organization", config.Organization, "repository", repository.Name, "environment", env, "deployment", deployment.GetID(), slog.Any("stati", stati), slog.Any("ref", deployment.GetRef()))
-				var thisStatus *github.DeploymentStatus
-				for _, status := range statuses {
-					if status.GetState() == "error" {
-						continue
-					}
-					if status.GetState() == "success" {
-						thisStatus = status
-					}
-				}
-				if thisStatus == nil {
-					continue
-				}
-
-				ref := deployment.GetRef()
-				if ref == "master" || ref == "main" {
-					environment.Version = deployment.GetSHA()[0:7]
-					environment.IsRelease = false
-				} else {
-					environment.Version = deployment.GetRef()
-					environment.IsRelease = true
-				}
-				if environment.Version == repository.LatestRelease.Tag {
-					environment.IsCurrent = true
-				} else {
-					environment.IsCurrent = false
-				}
-				repository.Environments = append(repository.Environments, environment)
-				break
+// wasSuccessful also accepts deployments that have been replaced since: these are
+// "inactive" now, but still have the "success" status in their history.
+func wasSuccessful(ctx context.Context, gh *github.Client, organization string, repository string, id int64) (bool, error) {
+	opts := &github.ListOptions{PerPage: pageSize}
+	for {
+		statuses, resp, err := gh.Repositories.ListDeploymentStatuses(ctx, organization, repository, id, opts)
+		if err != nil {
+			return false, err
+		}
+		for _, status := range statuses {
+			if status.GetState() == "success" {
+				return true, nil
 			}
 		}
+		if resp.NextPage == 0 {
+			return false, nil
+		}
+		opts.Page = resp.NextPage
 	}
+}
 
-	return nil
+// isTag tells releases apart from deployments of a branch or a commit.
+func (repository *Repository) isTag(ctx context.Context, gh *github.Client, organization string, ref string) (bool, error) {
+	if ref == "" || ref == repository.DefaultBranch {
+		return false, nil
+	}
+	if ref == repository.LatestRelease.Tag {
+		return true, nil
+	}
+	_, _, err := gh.Git.GetRef(ctx, organization, repository.Name, "tags/"+ref)
+	if isNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (organization *Organization) RenderJson(ctx context.Context) (result []byte, err error) {
@@ -311,10 +419,14 @@ func (organization *Organization) RenderJson(ctx context.Context) (result []byte
 
 func (organization *Organization) RenderMarkdown(ctx context.Context, templateContent string) (string, error) {
 	// render the organization to markdown
-	tmpl := template.Must(template.New("organization").Parse(templateContent))
+	tmpl, err := template.New("organization").Parse(templateContent)
+	if err != nil {
+		slog.ErrorContext(ctx, "Unable to parse template", "error", err)
+		return "", err
+	}
 	// execute template to a string
 	var buffer bytes.Buffer
-	err := tmpl.Execute(&buffer, organization)
+	err = tmpl.Execute(&buffer, organization)
 	if err != nil {
 		slog.ErrorContext(ctx, "Unable to render organization", "error", err)
 		return "", err
@@ -347,3 +459,12 @@ func (repository *Repository) HasTag(tagName string) bool {
 	}
 	return false
 }
+
+// Hidden is the number of commits that are counted but not listed.
+func (c Commits) Hidden() int { return c.Count - len(c.Commits) }
+
+// Hidden is the number of pull requests that are counted but not listed.
+func (p PullRequests) Hidden() int { return p.Count - len(p.PullRequests) }
+
+// Hidden is the number of workflows that are counted but not listed.
+func (w Workflows) Hidden() int { return w.Count - len(w.Workflows) }

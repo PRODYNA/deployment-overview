@@ -6,6 +6,7 @@ import (
 	"github.com/prodyna/deployment-overview/config"
 	"github.com/prodyna/deployment-overview/publish"
 	"github.com/prodyna/deployment-overview/result"
+	"github.com/prodyna/deployment-overview/retry"
 	"log/slog"
 	"os"
 )
@@ -41,6 +42,7 @@ func do() error {
 	gh, err := github.NewClient(
 		github.WithEnterpriseURLs(c.GithubAPIURL, c.GithubAPIURL),
 		github.WithAuthToken(c.GithubToken),
+		github.WithTransport(retry.New()),
 	)
 	if err != nil {
 		slog.ErrorContext(ctx, "Unable to create github client", "error", err)
@@ -48,7 +50,10 @@ func do() error {
 	}
 
 	organization := &result.Organization{Title: c.Title, Repositories: []result.Repository{}}
-	err = organization.CreateEnvironmentDescriptions(ctx, c)
+	if err = organization.CreateEnvironmentDescriptions(ctx, c); err != nil {
+		slog.ErrorContext(ctx, "Unable to create environment descriptions", "error", err)
+		return err
+	}
 	err = organization.IterateRepositories(ctx, gh, *c)
 	if err != nil {
 		slog.ErrorContext(ctx, "Unable to iterate repositories", "error", err)
